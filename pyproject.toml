@@ -1,0 +1,13 @@
+[project]
+name = "feb-web-scrapper"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "httpx>=0.28.1",
+    "requests>=2.34.2",
+    "rich>=15.0.0",
+    "sqlitedict>=2.1.0",
+]

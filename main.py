@@ -1,10 +1,13 @@
 import httpx
 import asyncio
 from sqlitedict import SqliteDict
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from enum import Enum
 from dataclasses import dataclass
 import time
+
+import urllib.parse
+import json
 
 import pyjsparser
 import hashlib
@@ -134,16 +137,23 @@ class Context:
 
     async def cooldown(self, new_state: State):
       self.state = Context.DownloadSlot.State.COOLING
+      time_to_sleep = self.time_remaining()
+      if time_to_sleep > 0:
+        await asyncio.sleep(time_to_sleep)
+      self.state = new_state
 
+    def time_remaining(self):
       if self.last_request_time == 0:
-        await asyncio.sleep(self.delay)
+        return self.delay
       else:
         now = time.monotonic()
         time_already_spent = now - self.last_request_time
         actual_delay_to_sleep = self.delay - time_already_spent
         if actual_delay_to_sleep > 0:
-          await asyncio.sleep(actual_delay_to_sleep)
-      self.state = new_state
+          return actual_delay_to_sleep
+        else:
+          return 0
+        
 
   def __init__(
       self, 
@@ -253,6 +263,7 @@ class TreeNode:
   short_title:          str
   onclick_data:         str | None
   href_to_description:  str | None
+  href_content:         str | None
   children:             list['TreeNode']
 
   def __init__(
@@ -263,6 +274,7 @@ class TreeNode:
     href_to_description: str | None
   ):
     self.malformed = False
+    self.href_content = None
 
     self.parse_node_onclick(onclick_code)
     self.parse_type(type_as_alt)
@@ -412,7 +424,72 @@ class TreeNode:
       return f"{Namespace.FEB_WEB_COMMON}/{self.onclick_data}"
     return None
 
-async def fetch_tree_layer(ctx: Context, url: str) -> list[TreeNode]:
+async def fetch_tree_node(ctx: Context, link: Tag) -> TreeNode:
+  short_title  = link.get_text(strip=True)
+  
+  img = link.find("img")
+  if img is None:
+    raise ValueError(f"expected link to have img, found at: {link}")
+
+  type = img.attrs["alt"]
+  if type is not None:
+    type = str(type)
+
+  onclick_code        = img.get("onclick")
+  if onclick_code is not None:
+    onclick_code = str(onclick_code)
+
+  href_to_description = link["href"]
+  if href_to_description is not None:
+    href_to_description = str(href_to_description)
+
+  node = TreeNode(
+    type, 
+    short_title, 
+    onclick_code, 
+    href_to_description
+  )
+
+  if (not node.malformed) and (node.type == TreeNode.NodeType.FILE):
+    description_url  = node.description_url()
+    if description_url is not None:
+      description_page = await ctx.get_page(description_url)
+      description_soup = BeautifulSoup(description_page.as_html, "html.parser")
+    
+      buttons = description_soup.find_all("a", class_="smallbutton")
+      for button in buttons:
+        if (href := button.get("href")) is not None:
+          if str(href) == "javascript:Doc()":
+            parsed_url   = urllib.parse.urlparse(description_url)
+            parsed_query = dict(urllib.parse.parse_qsl(parsed_url.query))
+
+            if parsed_query.get('cmd') == '1':
+              parsed_query['cmd'] = '2'
+              new_query = urllib.parse.urlencode(parsed_query)
+              node.href_content = parsed_url._replace(query=new_query).geturl()
+            else:
+              raise RuntimeError("unexpected data")
+
+
+      print(buttons)
+      if (len(buttons)) == 0:
+        print("Url with zero buttons:", link)
+        print(node)
+        print()
+    else:
+      node.malformed = True
+  return node
+
+async def fetch_folder_from_url(ctx: Context, url: str) -> TreeNode:
+  [parent, *children] = await fetch_tree_layer(ctx, url, include_parent=True)
+  parent.type = TreeNode.NodeType.FOLDER
+  parent.onclick_data = url.removeprefix("https://feb-web.ru/feb/common/")
+  parent.children = await asyncio.gather(
+      *(fetch_tree(ctx, child) for child in children)
+  )
+  return parent
+    
+async def fetch_tree_layer(ctx: Context, url: str, include_parent=False) -> list[TreeNode]:
   page = await ctx.get_page(url)
   if page.malformed:
     raise ValueError(f"page is weird {url}")
@@ -428,52 +505,15 @@ async def fetch_tree_layer(ctx: Context, url: str) -> list[TreeNode]:
 
   links = soup_ctx.find_all("a")
 
+  nodes = await asyncio.gather(*(fetch_tree_node(ctx, link) for link in links))
+
+  if include_parent:
+    return nodes
   result = []
-
-  for link in links:
-    short_title  = link.get_text(strip=True)
-    
-    img                 = link.find("img")
-    if img is None:
-      raise ValueError(f"expected link to have img, found at: {url}, {link}")
-
-    type = img.attrs["alt"]
-    if type is not None:
-      type = str(type)
-
-    onclick_code        = img.get("onclick")
-    if onclick_code is not None:
-      onclick_code = str(onclick_code)
-
-    href_to_description = link["href"]
-    if href_to_description is not None:
-      href_to_description = str(href_to_description)
-
-    node = TreeNode(
-      type, 
-      short_title, 
-      onclick_code, 
-      href_to_description
-    )
-
-    if (not node.malformed) and (node.type == TreeNode.NodeType.FILE):
-      description_url  = node.description_url()
-      if description_url is not None:
-        description_page = await ctx.get_page(description_url)
-        description_soup = BeautifulSoup(description_page.as_html, "html.parser")
-      
-        buttons = description_soup.find_all("a", class_="smallbutton")
-        print(buttons)
-        if (len(buttons)) == 0:
-          print("Url with zero buttons:", link)
-          print(node)
-          print()
-      else:
-        node.malformed = True
-      
-    # skip the first opened one
+  for node in nodes:
     if node.type != TreeNode.NodeType.OPENED:
       result.append(node)
+
   return result
 
 async def fetch_tree(ctx: Context, node: TreeNode, max_depth=-1):
@@ -508,17 +548,48 @@ def print_tree(node: TreeNode):
   print_tree_t(node, 0)
   print(*lines, sep="\n")
 
+async def export_dict_from_tree(ctx: Context, node: TreeNode):
+  result = dict()
+  
+  assert not node.malformed
+
+  href_description = node.description_url()
+  assert href_description is not None
+
+  result["type"]              = node.type.value
+  result["short_title"]       = node.short_title
+  result["href_content"]      = node.href_content
+  result["hash_content"]      = None
+  result["href_description"]  = href_description
+  result["hash_description"]  = None
+
+  if node.href_content:
+    content_content = await ctx.get_page(node.href_content)
+    assert not content_content.malformed
+    result["hash_content"] = content_content.content_hash
+  if href_description:
+    content_description = await ctx.get_page(href_description)
+    assert not content_description.malformed
+    result["hash_description"] = content_description.content_hash
+    
+  result["children"] = await asyncio.gather(
+      *(export_dict_from_tree(ctx, child) for child in node.children)
+  )
+
+  return result
+      
+
 async def entrypoint(ctx: Context):
   # debug_fresh_restart(ctx)
   # here we do things 
   # url =  "https://feb-web.ru/feb/common/tree.asp?/feb/byliny/texts/p10/p1041345.htm1"
-  url =  "https://feb-web.ru/feb/common/tree.asp?/feb/byliny"
-  nodes = await fetch_tree_layer(ctx, url)
-  nodes = await asyncio.gather(*(fetch_tree(ctx, node) for node in nodes))
-  for node in nodes:
-    # print_tree(node)
-    for tn in iter_tree(node):
-      print(node)
+  url =  "https://feb-web.ru/feb/common/tree.asp?/feb/byliny/texts/so7/so7.html&-"
+
+  node = await fetch_folder_from_url(ctx, url)
+  data = await export_dict_from_tree(ctx, node)
+
+  with open("output.json", "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=4, ensure_ascii=False)
 
 
 async def main():
@@ -526,9 +597,8 @@ async def main():
   cache_path = "cache.db"
   delay = 3
 
-  headers={
+  headers = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-    "Connection": "close"
   }
 
   with \
@@ -551,7 +621,11 @@ async def main():
 
       with Progress(
           TextColumn("{task.description}"), 
-          BarColumn(bar_width=40, complete_style="blue", finished_style="blue"),
+          BarColumn(
+            bar_width=40, 
+            complete_style="blue", 
+            finished_style="blue"
+          ),
           TaskProgressColumn(),                                    
           console=console,
           redirect_stdout=True 
@@ -565,6 +639,8 @@ async def main():
         original_print = builtins.print
         builtins.print = progress.console.print
 
+        State = Context.DownloadSlot.State
+
         async def screen_updater():
           tick = 0 
           try:
@@ -572,7 +648,7 @@ async def main():
               for idx, slot in enumerate(ctx.progress):
                 task_id = rich_tasks[idx]
                 
-                current_url = getattr(slot, 'url', '') or ''
+                current_url = slot.url or ''
                 
                 # Бегущая строка (телевизор) для длинных URL
                 if current_url:
@@ -589,64 +665,38 @@ async def main():
                 
                 desc_width = 50
                 state = slot.state
-                State = Context.DownloadSlot.State
 
-                # 1. Простой
-                if not slot.used or state == State.IDLE:
-                  text = f"Простой  #{idx}"
-                  # Выравниваем текст ДО применения тегов rich, чтобы избежать кривых отступов
-                  desc = f"[dim]{text.ljust(desc_width)}[/dim]"
-                  progress.update(task_id, description=desc, total=1, completed=0)
+                total     = 1
+                completed = 0
 
-                # 2. Ожидание (обычное или при ошибке/backoff)
-                elif state in (State.COOLING, State.RETRYING):
-                  color = "bold cyan" if state == State.COOLING else "bold red"
-                  label = "Спит    " if state == State.COOLING else "Повтор  "
-                  
-                  text = f"{label} #{idx}{display_url}"
-                  desc = f"[{color}]{text.ljust(desc_width)}[/{color}]"
-                  
-                  if slot.last_request_time == 0.0:
-                      progress.update(task_id, description=desc, total=1, completed=1)
-                  else:
-                      now = time.monotonic()
-                      elapsed = now - slot.last_request_time
-                      # Используем slot.delay (а не ctx.delay), чтобы таймер правильно 
-                      # работал при экспоненциальном увеличении задержки (RETRYING)
-                      remain = max(0.0, slot.delay - elapsed)
-                      
-                      progress.update(
-                          task_id, 
-                          description=desc,
-                          total=slot.delay,
-                          completed=remain
-                      )
-                      
-                # 3. Установка соединения
-                elif state == State.CONNECTING:
-                  text = f"Соедин.  #{idx}{display_url}"
-                  desc = f"[yellow]{text.ljust(desc_width)}[/yellow]"
-                  # total=None заставляет прогресс-бар плавать туда-сюда (indeterminate)
-                  progress.update(task_id, description=desc, total=None, completed=0)
-                      
-                # 4. Непосредственно скачивание
-                elif state == State.DOWNLOADING:
-                  text = f"Качает   #{idx}{display_url}"
-                  desc = f"[green]{text.ljust(desc_width)}[/green]"
-                  tot = slot.total_size if slot.total_size > 0 else None
-                  progress.update(
-                      task_id, 
-                      description=desc,
-                      total=tot, 
-                      completed=slot.downloaded
-                  )
+                match state:
+                  case State.IDLE:
+                    style = "dim"
+                  case State.COOLING:
+                    style     = "bold cyan"
+                    total     = slot.delay
+                    completed = slot.time_remaining()
+                  case State.RETRYING:
+                    style     = "bold red"
+                    total     = slot.delay
+                    completed = slot.time_remaining()
+                  case State.CONNECTING:
+                    style     = "yellow"
+                    total     = None
+                    completed = 0
+                  case State.DOWNLOADING:
+                    style     = "green"
+                    total     = slot.downloaded
+                    completed = slot.total_size if slot.total_size > 0 else slot.downloaded
+                  case State.DOWNLOADED:
+                    style = "bold green"
+                    total     = slot.downloaded
+                    completed = slot.downloaded
 
-                # 5. Загрузка завершена
-                elif state == State.DOWNLOADED:
-                  text = f"Готово   #{idx}{display_url}"
-                  desc = f"[bold green]{text.ljust(desc_width)}[/bold green]"
-                  tot = slot.total_size if slot.total_size > 0 else 1
-                  progress.update(task_id, description=desc, total=tot, completed=tot)
+                text = f"{state} #{idx}: {display_url}"
+                description = f"[{style}]{text.ljust(desc_width)}[/{style}]"
+
+                progress.update(task_id, description=description, total=total, completed=completed)
                   
               tick += 1
               await asyncio.sleep(0.1)
